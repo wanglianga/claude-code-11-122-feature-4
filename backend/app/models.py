@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 
 from sqlalchemy import (
-    Column, Integer, String, Text, Float, ForeignKey, DateTime, UniqueConstraint
+    Column, Integer, String, Text, Float, ForeignKey, DateTime, UniqueConstraint, Index, Boolean, text
 )
 from sqlalchemy.orm import relationship
 
@@ -80,6 +80,49 @@ QC_DELIVERABLE = "DELIVERABLE"
 QC_REWORK = "REWORK"
 QC_PENDING = "PENDING_CUSTOMER"
 
+# ---------- 存放形态（决定可用架位类型与占用口径） ----------
+STORE_HANG = "HANG"        # 长衣/需悬挂：只能用净高足够的挂位，每件占 1 个挂位
+STORE_FOLD = "FOLD"        # 折衣：按实际厚度占折格容量
+STORAGE_FORM_LABEL = {
+    STORE_HANG: "悬挂（长衣）",
+    STORE_FOLD: "折衣",
+}
+
+# ---------- 区域 / 架位类型 ----------
+ZONE_HANG = "HANG"         # 挂架区：只收悬挂件，按“挂位”计容量（净高门槛）
+ZONE_FOLD = "FOLD"         # 折衣格区：只收折衣，按“厚度”计容量（多件可同格密排）
+ZONE_MIX = "MIX"           # 混合区：每件各占 1 格，同单尽量集中、少跨区
+ZONE_LABEL = {
+    ZONE_HANG: "挂架区",
+    ZONE_FOLD: "折衣格区",
+    ZONE_MIX: "混合区",
+}
+SLOT_OK = "OK"             # 架位正常可用（是否可放仍以当前实物占用为准）
+SLOT_DAMAGED = "DAMAGED"   # 架位损坏：停止入位，仅允许取出
+
+# ---------- 上架建议 / 存放位置 / 锁 / 待办 状态 ----------
+SUG_PLANNED = "PLANNED"    # 仅计划：未确认前不占容量，不能冒充已存入
+SUG_STORED = "STORED"      # 店员逐件确认实际入位
+SUG_CANCELLED = "CANCELLED"
+
+POS_SLOT = "SLOT"          # 在架位上
+POS_COUNTER = "COUNTER"    # 已拣到柜台暂存（门店仍负保管责任，交付确认才释放）
+
+PICKUP_OPEN = "OPEN"
+PICKUP_CLOSED = "CLOSED"
+PICKUP_CANCELLED = "CANCELLED"  # 顾客取消领取
+
+LOCK_PICK = "PICK"         # 待拣件操作权（两个店员抢同一件只能一个取得）
+LOCK_MOVE = "MOVE"         # 换架操作权
+
+TODO_MISSING = "MISSING"   # 缺件查找待办
+TODO_OPEN = "OPEN"
+TODO_DONE = "DONE"
+
+# 上架策略
+STRATEGY_MIX = "MIX_FIRST"        # 同单尽量放混合区：少跨区，通常多占空间
+STRATEGY_FORM = "FORM_PARTITION"  # 按形态固定分区密排：省空间，可能多区拣取
+
 
 class User(Base):
     __tablename__ = "users"
@@ -155,6 +198,10 @@ class Garment(Base):
     approved_sim = Column(Float, nullable=True)
     status = Column(String(24), nullable=False, default=G_RECEIVED)
     rework_count = Column(Integer, nullable=False, default=0)
+    # 存放形态：质检可交付后由门店维护。HANG 长衣只净高足够挂位；FOLD 按厚度占折格
+    storage_form = Column(String(8), nullable=True)
+    fold_thickness = Column(Float, nullable=True)  # 折衣实际厚度（折格容量单位），仅 FOLD
+    required_height = Column(Float, nullable=True)  # 悬挂所需净高（挂位净高门槛），仅 HANG
     delivered_pickup_id = Column(Integer, ForeignKey("pickups.id"), nullable=True)
     created_sim = Column(Float, nullable=False, default=0.0)
     order = relationship("Order")
@@ -253,9 +300,10 @@ class Pickup(Base):
     id = Column(Integer, primary_key=True)
     order_id = Column(Integer, ForeignKey("orders.id"), nullable=False)
     clerk = Column(String(64), nullable=False)
-    status = Column(String(8), nullable=False, default="OPEN")  # OPEN/CLOSED
+    status = Column(String(16), nullable=False, default=PICKUP_OPEN)  # OPEN/CLOSED/CANCELLED
     created_sim = Column(Float, nullable=False, default=0.0)
     closed_sim = Column(Float, nullable=True)
+    cancelled_sim = Column(Float, nullable=True)
     order = relationship("Order")
 
 
@@ -286,3 +334,114 @@ class Event(Base):
     order_id = Column(Integer, ForeignKey("orders.id"), nullable=True)
     garment_id = Column(Integer, ForeignKey("garments.id"), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+# ---------- 仓储：区域与架位 ----------
+
+class StorageZone(Base):
+    """存放区域：挂架区 / 折衣格区 / 混合区。"""
+    __tablename__ = "storage_zones"
+    id = Column(Integer, primary_key=True)
+    code = Column(String(32), unique=True, nullable=False)
+    name = Column(String(64), nullable=False)
+    zone_type = Column(String(8), nullable=False)  # HANG / FOLD / MIX
+    note = Column(String(256), default="")
+
+
+class StorageSlot(Base):
+    """架位（挂位 / 折格 / 混合格）。
+    - HANG 挂位：height 为净高，只能放 required_height<=height 的悬挂件，每件 1 位；
+    - FOLD 折格：capacity 为厚度容量，折衣按 fold_thickness 占用，可多件同格密排；
+    - MIX 混合格：每件各占 1 格（capacity 按“件”计），同单尽量集中。
+    架位是否可用以当前实物占用与损坏状态为准，计划格不算占用。"""
+    __tablename__ = "storage_slots"
+    id = Column(Integer, primary_key=True)
+    code = Column(String(32), unique=True, nullable=False)
+    zone_id = Column(Integer, ForeignKey("storage_zones.id"), nullable=False)
+    slot_type = Column(String(8), nullable=False)   # HANG / FOLD / MIX（与区域一致）
+    height = Column(Float, nullable=True)           # 挂位净高（仅 HANG/MIX 的悬挂门槛；MIX 挂格）
+    capacity = Column(Float, nullable=False, default=1.0)  # FOLD=厚度容量；HANG/MIX=可容件数（一般 1）
+    status = Column(String(8), nullable=False, default=SLOT_OK)  # OK / DAMAGED
+    zone = relationship("StorageZone")
+
+
+class GarmentPosition(Base):
+    """单件衣物在店内的唯一当前实物位置（架位或柜台）。
+    一件衣物全系统至多一条有效位置记录，保证不会同时显示在两个格；
+    换架采用两阶段：目的位实际接收后才删除原位记录。"""
+    __tablename__ = "garment_positions"
+    id = Column(Integer, primary_key=True)
+    garment_id = Column(Integer, ForeignKey("garments.id"), nullable=False, unique=True)
+    location_type = Column(String(8), nullable=False)  # SLOT / COUNTER
+    slot_id = Column(Integer, ForeignKey("storage_slots.id"), nullable=True)
+    counter_holder = Column(String(64), nullable=True)  # 柜台暂存保管人（取衣员）
+    entered_sim = Column(Float, nullable=False, default=0.0)
+    slot = relationship("StorageSlot")
+
+
+class StorageSuggestion(Base):
+    """上架建议（计划）。status=PLANNED 时不占任何容量；店员逐件确认实际入位后转 STORED。"""
+    __tablename__ = "storage_suggestions"
+    id = Column(Integer, primary_key=True)
+    garment_id = Column(Integer, ForeignKey("garments.id"), nullable=False)
+    slot_id = Column(Integer, ForeignKey("storage_slots.id"), nullable=False)
+    strategy = Column(String(16), nullable=False)  # MIX_FIRST / FORM_PARTITION
+    status = Column(String(10), nullable=False, default=SUG_PLANNED)  # PLANNED/STORED/CANCELLED
+    created_by = Column(String(64), nullable=False)
+    created_sim = Column(Float, nullable=False, default=0.0)
+    stored_sim = Column(Float, nullable=True)
+    __table_args__ = (Index("ix_suggestion_garment_open", "garment_id",
+                            postgresql_where=text("status = 'PLANNED'")),)
+
+
+class SlotMove(Base):
+    """换架工单（两阶段）。目的位实际接收前保留原位，期间同件不会出现在两格。"""
+    __tablename__ = "slot_moves"
+    id = Column(Integer, primary_key=True)
+    garment_id = Column(Integer, ForeignKey("garments.id"), nullable=False)
+    from_slot_id = Column(Integer, ForeignKey("storage_slots.id"), nullable=False)
+    to_slot_id = Column(Integer, ForeignKey("storage_slots.id"), nullable=False)
+    status = Column(String(12), nullable=False, default="IN_TRANSIT")  # IN_TRANSIT / DONE / CANCELLED
+    created_by = Column(String(64), nullable=False)
+    created_sim = Column(Float, nullable=False, default=0.0)
+    completed_sim = Column(Float, nullable=True)
+
+
+class OperationLock(Base):
+    """待拣/换架操作权。部分唯一索引保证同一衣物同时只有一个有效锁。"""
+    __tablename__ = "operation_locks"
+    id = Column(Integer, primary_key=True)
+    garment_id = Column(Integer, ForeignKey("garments.id"), nullable=False)
+    lock_type = Column(String(8), nullable=False)   # PICK / MOVE
+    holder = Column(String(64), nullable=False)
+    pickup_id = Column(Integer, ForeignKey("pickups.id"), nullable=True)
+    move_id = Column(Integer, ForeignKey("slot_moves.id"), nullable=True)
+    acquired_sim = Column(Float, nullable=False, default=0.0)
+    __table_args__ = (
+        Index("ix_oplock_garment_active", "garment_id", unique=True,
+              postgresql_where=text("active = true")),
+    )
+    active = Column(Boolean, nullable=False, default=True)
+
+
+class PickupListItem(Base):
+    """顾客发起领取时固定的本次件集合（快照），随后不随订单状态变化。"""
+    __tablename__ = "pickup_list_items"
+    id = Column(Integer, primary_key=True)
+    pickup_id = Column(Integer, ForeignKey("pickups.id"), nullable=False)
+    garment_id = Column(Integer, ForeignKey("garments.id"), nullable=False)
+    __table_args__ = (UniqueConstraint("pickup_id", "garment_id"),)
+
+
+class StorageTodo(Base):
+    """缺件查找等待办：拣货时发现实物不在系统所示位置，登记后继续其余件。"""
+    __tablename__ = "storage_todos"
+    id = Column(Integer, primary_key=True)
+    garment_id = Column(Integer, ForeignKey("garments.id"), nullable=False)
+    pickup_id = Column(Integer, ForeignKey("pickups.id"), nullable=True)
+    type = Column(String(16), nullable=False, default=TODO_MISSING)
+    status = Column(String(8), nullable=False, default=TODO_OPEN)  # OPEN / DONE
+    note = Column(String(256), default="")
+    created_by = Column(String(64), nullable=False)
+    created_sim = Column(Float, nullable=False, default=0.0)
+    resolved_sim = Column(Float, nullable=True)

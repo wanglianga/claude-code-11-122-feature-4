@@ -17,7 +17,16 @@
                     <span v-else class="muted">无</span>
                   </template>
                 </el-table-column>
-                <el-table-column prop="location" label="当前位置" width="160" />
+                <el-table-column prop="location" label="业务位置" width="150" />
+                <el-table-column label="实物位置" width="170">
+                  <template #default="{ row: g }">
+                    <el-tag v-if="g.position" size="small"
+                            :type="g.position.location_type === 'COUNTER' ? 'warning' : 'info'">
+                      {{ g.position.label }}
+                    </el-tag>
+                    <span v-else class="muted">未入位</span>
+                  </template>
+                </el-table-column>
                 <el-table-column label="质量状态" width="130">
                   <template #default="{ row: g }">
                     <el-tag v-if="g.latest_qc" size="small"

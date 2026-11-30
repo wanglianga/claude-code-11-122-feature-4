@@ -10,12 +10,14 @@ from ..db import get_db
 from ..deps import require_roles
 from ..events import log_event
 from ..models import (
-    Batch, BatchItem, Customer, G_APPROVED, G_BATCHED, Garment, Order, Program, User,
+    Batch, BatchItem, Customer, G_APPROVED, G_BATCHED, G_READY_PICKUP, G_WASHED,
+    Garment, Order, Program, STORE_FOLD, STORE_HANG, User,
 )
 
 router = APIRouter(prefix="/api/demo", tags=["demo"])
 
 DEMO_TAGS = ["DEMO-A-001", "DEMO-B-001"]
+STORAGE_DEMO_TAGS = ["ST-COAT-1", "ST-FOLD-1", "ST-FOLD-2", "ST-WET-1"]
 
 
 @router.post("/ab-scenario")
@@ -87,4 +89,62 @@ def create_ab_scenario(
             {"code": "BAT-B", "program": light.name, "deadline_sim": batch_b.deadline_sim},
         ],
         "hint": "到“机台与排程”页分别用 FCFS 与 MIN_CLEANING 预览：AB → A T+6/B T+17；BA → B T+6/A T+12",
+    }
+
+
+@router.post("/storage-scenario")
+def create_storage_scenario(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("OPERATOR", "INTAKE", "CLERK", "QC")),
+):
+    """仓储演示：同单 1 件长大衣（悬挂，需净高 140）+ 2 件薄折衣（厚度各 0.8），
+    均质检合格待上架；另有 1 件仍在洗护（WASHED 未质检），演示“不等齐、不挡架”。
+    对比：混合区每件 1 格共 3 格、同 1 区；形态分区长衣 1 挂位 + 两薄衣同用 1 折格共 2 格、跨 2 区。"""
+    if db.query(Garment).filter(Garment.tag.in_(STORAGE_DEMO_TAGS)).count():
+        raise HTTPException(409, "仓储演示场景已存在（ST-COAT-1 / ST-FOLD-1 / ST-FOLD-2 / ST-WET-1）")
+    now = sim_now(db)
+    blue = db.query(Program).filter_by(code="BLUE").one()
+    customer = db.query(Customer).filter_by(phone="13800000003").first()
+    if not customer:
+        customer = Customer(name="赵六（演示）", phone="13800000003")
+        db.add(customer)
+        db.flush()
+    order = Order(code="XD-STORE-03", customer_id=customer.id, created_sim=now)
+    order.intake_count = 4
+    order.count_confirmed_by = customer.name
+    order.count_confirmed_sim = now
+    order.status = "CONFIRMED"
+    db.add(order)
+    db.flush()
+
+    def mk(tag, desc, status, form, thickness=None, height=None):
+        g = Garment(
+            tag=tag, order_id=order.id, description=desc, fabric="云绒（虚构）",
+            color="藏青", damage_notes="（演示）无", stain_estimate="（演示）预估可淡化，不作保证",
+            proposed_program_id=blue.id, approved_program_id=blue.id,
+            approved_by=customer.name, approved_sim=now, status=status, created_sim=now,
+            storage_form=form, fold_thickness=thickness, required_height=height,
+        )
+        db.add(g)
+        db.flush()
+        return g
+
+    coat = mk("ST-COAT-1", "长大衣", G_READY_PICKUP, STORE_HANG, height=140.0)
+    fold1 = mk("ST-FOLD-1", "薄折衣一", G_READY_PICKUP, STORE_FOLD, thickness=0.8)
+    fold2 = mk("ST-FOLD-2", "薄折衣二", G_READY_PICKUP, STORE_FOLD, thickness=0.8)
+    wet = mk("ST-WET-1", "仍在洗护件", G_WASHED, None)  # 未质检、无存放形态，不参与上架
+    log_event(db, user.name, "DEMO_STORAGE",
+              "载入仓储演示：同单 1 长大衣+2 薄折衣已合格待上架，另有 1 件仍在洗护（不等齐不挡架）",
+              order_id=order.id)
+    db.commit()
+    return {
+        "order_id": order.id,
+        "order_code": order.code,
+        "ready_garments": [
+            {"tag": coat.tag, "form": STORE_HANG, "required_height": 140.0},
+            {"tag": fold1.tag, "form": STORE_FOLD, "fold_thickness": 0.8},
+            {"tag": fold2.tag, "form": STORE_FOLD, "fold_thickness": 0.8},
+        ],
+        "not_ready": [{"tag": wet.tag, "status": G_WASHED}],
+        "hint": "到“仓储架位”页分别用 MIX_FIRST 与 FORM_PARTITION 生成建议并对比 3格/1区 vs 2格/2区",
     }

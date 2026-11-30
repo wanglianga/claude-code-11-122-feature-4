@@ -1,10 +1,24 @@
 """序列化辅助：把模型转成前端可直接展示的 dict。"""
 from sqlalchemy.orm import Session
 
+from . import storage_service as svc
 from .models import (
     Batch, BatchItem, Event, GARMENT_LOCATION, GARMENT_RESPONSIBILITY,
-    Garment, MachineRun, Order, PickupItem, Program, QCRecord,
+    Garment, MachineRun, Order, PickupItem, POS_COUNTER, Program,
+    QCRecord, StorageSlot,
 )
+
+
+def _position_brief(db: Session, g: Garment) -> dict | None:
+    pos = svc.garment_position(db, g.id)
+    if not pos:
+        return None
+    if pos.location_type == POS_COUNTER:
+        return {"location_type": POS_COUNTER, "slot_code": None,
+                "counter_holder": pos.counter_holder, "label": f"柜台暂存（保管人 {pos.counter_holder}）"}
+    slot = db.get(StorageSlot, pos.slot_id)
+    return {"location_type": pos.location_type, "slot_code": slot.code if slot else None,
+            "counter_holder": None, "label": f"架位 {slot.code}" if slot else "架位"}
 
 
 def garment_dict(db: Session, g: Garment) -> dict:
@@ -46,6 +60,10 @@ def garment_dict(db: Session, g: Garment) -> dict:
             "inspector": latest_qc.inspector, "created_sim": latest_qc.created_sim,
         },
         "delivered_pickup_id": g.delivered_pickup_id,
+        "storage_form": g.storage_form,
+        "fold_thickness": g.fold_thickness,
+        "required_height": g.required_height,
+        "position": _position_brief(db, g),
     }
 
 
